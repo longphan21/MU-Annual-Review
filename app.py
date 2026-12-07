@@ -1,0 +1,19 @@
+from ui_theme import init_theme, render_sidebar_menu
+from database import init_database
+from mu_calculator import render_mu_calculator_page
+
+init_theme(page_title="MU & Annual Review System")
+init_database()
+
+MENU_ITEMS = [
+    ("1. Measurement Uncertainty", ":material/straighten:"),
+]
+
+page = render_sidebar_menu(
+    brand_title="🔬 LAB SYSTEM",
+    brand_subtitle="MU & Annual Review Module",
+    menu_items=MENU_ITEMS,
+)
+
+if page == "1. Measurement Uncertainty":
+    render_mu_calculator_page()
