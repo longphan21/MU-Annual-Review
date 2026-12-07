@@ -437,6 +437,7 @@ def render_mu_calculator_page():
                 default_value=2,
                 format_func=lambda x: f"{x} Levels" if x > 1 else "1 Level",
                 disabled=step1_locked,
+                on_value_change=_unlock_step2,
             )
 
             mu_method = persistent_selectbox(
@@ -455,6 +456,11 @@ def render_mu_calculator_page():
                 if num_levels == 2
                 else (["Level 1 (LOW)", "Level 2 (MID)", "Level 3 (HIGH)"] if num_levels == 3 else ["Level 1"])
             )
+            short_eqa_labels = (
+                ["☑️ L1 (LOW)", "☑️ L2 (HIGH)"]
+                if num_levels == 2
+                else (["☑️ L1 (LOW)", "☑️ L2 (MID)", "☑️ L3 (HIGH)"] if num_levels == 3 else ["☑️ Chọn"])
+            )
 
             render_html(f"""
             <div class="history-meta-bar" style="margin-top:4px; margin-bottom:2px;">
@@ -465,11 +471,11 @@ def render_mu_calculator_page():
             </div>
             """)
 
-        # Tra cứu dữ liệu đã lưu trước đó của xét nghiệm này trong năm đánh giá
+        # Tra cứu dữ liệu đã lưu trước đó theo từng mức nồng độ
         state_sig = f"{sel_year}_{sel_inst}_{sel_test}"
         data_ver = int(st.session_state.get("_mu_data_ver", 0))
 
-        saved_eqa_months: set = set()
+        saved_eqa_by_lv: Dict[int, set] = {}
         saved_lots_by_lv: Dict[int, set] = {}
         if not df_mu_all.empty:
             sub_prev = df_mu_all[
@@ -478,22 +484,31 @@ def render_mu_calculator_page():
                 & (df_mu_all["review_year"].astype(str).str.strip() == str(sel_year))
             ]
             for _, pr in sub_prev.iterrows():
-                e_raw = str(pr.get("selected_eqa", ""))
-                saved_eqa_months.update({x.strip() for x in e_raw.split(",") if x.strip() and x.strip() != "-"})
                 lv_no_p = int(pr.get("level_no", 1) or 1)
+                e_raw = str(pr.get("selected_eqa", ""))
+                e_items = {x.strip() for x in e_raw.split(",") if x.strip() and x.strip() != "-"}
+                if e_items:
+                    saved_eqa_by_lv[lv_no_p] = e_items
                 l_raw = str(pr.get("selected_lots", ""))
-                saved_lots_by_lv[lv_no_p] = {
-                    x.split("(")[0].strip() for x in l_raw.split(",") if x.strip() and x.strip() != "-"
-                }
+                l_items = {x.split("(")[0].strip() for x in l_raw.split(",") if x.strip() and x.strip() != "-"}
+                if l_items:
+                    saved_lots_by_lv[lv_no_p] = l_items
 
         # ======================================================================
-        # STEP 2: Ubias% (EQA GOM THEO TỪNG NĂM — CLICK ĐỂ XỔ CÁC THÁNG)
+        # STEP 2: Ubias% THEO TỪNG MỨC NỒNG ĐỘ (EQA GOM THEO TỪNG NĂM)
         # ======================================================================
-        ubias_raw = 0.0
-        rms_bias_raw = 0.0
-        uref_rms_raw = 0.0
-        ubias_m = 0
-        selected_eqa_str = "-"
+        ubias_by_lv: Dict[int, Dict[str, Any]] = {
+            lv_i: {
+                "has_valid": False,
+                "m": 0,
+                "rms_bias_raw": 0.0,
+                "uref_rms_raw": 0.0,
+                "ubias_raw": 0.0,
+                "months_str": "-",
+                "missing_peer_months": [],
+            }
+            for lv_i in range(1, num_levels + 1)
+        }
         method_note = ""
 
         if "_lock_mu_step2" not in st.session_state:
@@ -526,7 +541,9 @@ def render_mu_calculator_page():
                         disabled=step2_locked,
                         key="mu_clear_eqa_btn",
                     ):
-                        st.session_state["_persist_mu_eqa"][state_sig] = set()
+                        st.session_state["_persist_mu_eqa"][state_sig] = {
+                            lv_i: set() for lv_i in range(1, num_levels + 1)
+                        }
                         st.session_state[eqa_reset_key] += 1
                         st.rerun()
             with h2_3:
@@ -575,96 +592,141 @@ def render_mu_calculator_page():
                     df_eqa_test["bias_j_pct"] = bias_preview
                     df_eqa_test["uref_j_pct"] = uref_preview
 
-                    # Mặc định trống để người dùng chủ động mở từng năm và tự tích chọn
-                    persisted_eqa = st.session_state["_persist_mu_eqa"].get(state_sig)
-                    initial_checked_set = persisted_eqa if persisted_eqa is not None else saved_eqa_months
+                    # Tùy chọn dùng chung kỳ EQA của Level 1 cho tất cả các mức (khi EQA không sát từng mức IQC)
+                    share_lv1_bias = False
+                    if num_levels > 1:
+                        share_lv1_bias = st.checkbox(
+                            "🔗 Dùng chung kỳ EQA (Ubias%) của Level 1 cho tất cả các mức",
+                            value=False,
+                            disabled=step2_locked,
+                            key=f"mu_share_lv1_bias_{state_sig}",
+                        )
+
+                    persisted_map = st.session_state["_persist_mu_eqa"].get(state_sig)
+                    init_eqa_by_lv: Dict[int, set] = {}
+                    for lv_i in range(1, num_levels + 1):
+                        if isinstance(persisted_map, dict) and lv_i in persisted_map:
+                            init_eqa_by_lv[lv_i] = persisted_map[lv_i]
+                        else:
+                            init_eqa_by_lv[lv_i] = saved_eqa_by_lv.get(lv_i, set())
 
                     avail_years = sorted(df_eqa_test["_yr"].unique().tolist(), reverse=True)
-                    selected_row_frames: List[pd.DataFrame] = []
-                    current_checked_months: set = set()
+                    selected_frames_by_lv: Dict[int, List[pd.DataFrame]] = {
+                        lv_i: [] for lv_i in range(1, num_levels + 1)
+                    }
+                    current_checked_by_lv: Dict[int, set] = {
+                        lv_i: set() for lv_i in range(1, num_levels + 1)
+                    }
 
-                    eqa_ed_cols = [
-                        "use_eqa", "month_year", "lab_result", "assigned_value",
-                        "peer_sd", "peer_n", "bias_j_pct", "uref_j_pct", "z_score"
-                    ]
+                    active_check_lvs = [1] if share_lv1_bias else list(range(1, num_levels + 1))
+                    eqa_ed_cols = (
+                        ["month_year"]
+                        + [f"use_lv{lv_i}" for lv_i in active_check_lvs]
+                        + [
+                            "lab_result", "assigned_value", "peer_sd", "peer_n",
+                            "bias_j_pct", "uref_j_pct", "z_score"
+                        ]
+                    )
+
+                    col_cfg_eqa = {
+                        "month_year": st.column_config.TextColumn("Tháng", width="small", disabled=True),
+                        "lab_result": st.column_config.NumberColumn("Lab (X_PXN)", format="%.3f", width="small", disabled=True),
+                        "assigned_value": st.column_config.NumberColumn("Assigned (X_ref)", format="%.3f", width="small", disabled=True),
+                        "peer_sd": st.column_config.NumberColumn("Peer SD", format="%.4f", width="small", disabled=True),
+                        "peer_n": st.column_config.NumberColumn("Peer N", format="%d", width="small", disabled=True),
+                        "bias_j_pct": st.column_config.NumberColumn("Bias_j %", format="%+.4f%%", width="small", disabled=True),
+                        "uref_j_pct": st.column_config.NumberColumn("Uref_j %", format="%.4f%%", width="small", disabled=True),
+                        "z_score": st.column_config.NumberColumn("z-score", format="%+.2f", width="small", disabled=True),
+                    }
+                    for lv_i in active_check_lvs:
+                        lbl_chk = "☑️ Chọn chung" if share_lv1_bias else short_eqa_labels[lv_i - 1]
+                        col_cfg_eqa[f"use_lv{lv_i}"] = st.column_config.CheckboxColumn(
+                            lbl_chk, width="small", disabled=step2_locked
+                        )
 
                     for yr_val in avail_years:
                         sub_sort = ["_mo"] + (["batch_no"] if "batch_no" in df_eqa_test.columns else [])
                         df_yr = df_eqa_test[df_eqa_test["_yr"] == yr_val].sort_values(by=sub_sort).reset_index(drop=True)
-                        ed_key = f"mu_eqa_ed_{state_sig}_{yr_val}_{st.session_state[eqa_reset_key]}_{int(step2_locked)}_{data_ver}"
+                        ed_key = (
+                            f"mu_eqa_ed_{state_sig}_{yr_val}_{num_levels}_{int(share_lv1_bias)}"
+                            f"_{st.session_state[eqa_reset_key]}_{int(step2_locked)}_{data_ver}"
+                        )
                         seed_key = f"_seed_{ed_key}"
 
                         if seed_key not in st.session_state or len(st.session_state[seed_key]) != len(df_yr):
                             df_seed = df_yr.copy()
-                            df_seed["use_eqa"] = [
-                                str(m).strip() in initial_checked_set for m in df_seed["month_year"].tolist()
-                            ]
+                            for lv_i in active_check_lvs:
+                                df_seed[f"use_lv{lv_i}"] = [
+                                    str(m).strip() in init_eqa_by_lv[lv_i] for m in df_seed["month_year"].tolist()
+                                ]
                             st.session_state[seed_key] = df_seed[eqa_ed_cols].copy()
 
-                        # Tiêu đề expander giữ cố định theo năm để không bị tự đóng khi tích từng ô
                         yr_label = f"Năm {yr_val}" if yr_val > 0 else "Chưa rõ năm"
                         exp_title = f"📅 {yr_label} — {len(df_yr)} kỳ EQA (bấm để mở chọn tháng)"
 
                         with st.expander(exp_title, expanded=False):
                             edited_yr = st.data_editor(
                                 st.session_state[seed_key],
-                                column_config={
-                                    "use_eqa": st.column_config.CheckboxColumn("☑️ Chọn", width="small", disabled=step2_locked),
-                                    "month_year": st.column_config.TextColumn("Tháng", width="small", disabled=True),
-                                    "lab_result": st.column_config.NumberColumn("Lab (X_PXN)", format="%.3f", width="small", disabled=True),
-                                    "assigned_value": st.column_config.NumberColumn("Assigned (X_ref)", format="%.3f", width="small", disabled=True),
-                                    "peer_sd": st.column_config.NumberColumn("Peer SD", format="%.4f", width="small", disabled=True),
-                                    "peer_n": st.column_config.NumberColumn("Peer N", format="%d", width="small", disabled=True),
-                                    "bias_j_pct": st.column_config.NumberColumn("Bias_j %", format="%+.4f%%", width="small", disabled=True),
-                                    "uref_j_pct": st.column_config.NumberColumn("Uref_j %", format="%.4f%%", width="small", disabled=True),
-                                    "z_score": st.column_config.NumberColumn("z-score", format="%+.2f", width="small", disabled=True),
-                                },
+                                column_config=col_cfg_eqa,
                                 use_container_width=True,
                                 hide_index=True,
                                 key=ed_key,
                             )
 
-                        sel_mask = edited_yr["use_eqa"] == True
-                        if sel_mask.any():
-                            sub_sel = df_yr.loc[sel_mask.index[sel_mask]]
-                            selected_row_frames.append(sub_sel)
-                            current_checked_months.update(sub_sel["month_year"].astype(str).str.strip().tolist())
+                        for lv_i in active_check_lvs:
+                            sel_mask = edited_yr[f"use_lv{lv_i}"] == True
+                            if sel_mask.any():
+                                sub_sel = df_yr.loc[sel_mask.index[sel_mask]]
+                                selected_frames_by_lv[lv_i].append(sub_sel)
+                                current_checked_by_lv[lv_i].update(
+                                    sub_sel["month_year"].astype(str).str.strip().tolist()
+                                )
 
-                    st.session_state["_persist_mu_eqa"][state_sig] = current_checked_months
+                    # Nếu bật dùng chung Level 1 -> gán kết quả của Level 1 sang các mức còn lại
+                    if share_lv1_bias:
+                        for lv_i in range(2, num_levels + 1):
+                            selected_frames_by_lv[lv_i] = list(selected_frames_by_lv[1])
+                            current_checked_by_lv[lv_i] = set(current_checked_by_lv[1])
 
-                    df_selected_all_eqa = (
-                        pd.concat(selected_row_frames, ignore_index=True)
-                        .sort_values(by=["_yr", "_mo"])
-                        .reset_index(drop=True)
-                        if selected_row_frames
-                        else pd.DataFrame()
-                    )
+                    st.session_state["_persist_mu_eqa"][state_sig] = current_checked_by_lv
 
-                    ubias_res = _calc_ubias_from_eqa(df_selected_all_eqa)
-                    ubias_m = ubias_res["m"]
-                    rms_bias_raw = ubias_res["rms_bias_raw"]
-                    uref_rms_raw = ubias_res["uref_rms_raw"]
-                    ubias_raw = ubias_res["ubias_raw"]
-                    selected_eqa_str = ubias_res["months_str"]
+                    # Tính và hiển thị Ubias% riêng cho từng mức nồng độ
+                    b_cols = st.columns(num_levels)
+                    for idx_lv in range(num_levels):
+                        lv_i = idx_lv + 1
+                        lv_title = level_names[idx_lv]
+                        frames_lv = selected_frames_by_lv[lv_i]
+                        df_sel_lv = (
+                            pd.concat(frames_lv, ignore_index=True)
+                            .sort_values(by=["_yr", "_mo"])
+                            .reset_index(drop=True)
+                            if frames_lv
+                            else pd.DataFrame()
+                        )
+                        res_lv = _calc_ubias_from_eqa(df_sel_lv)
+                        ubias_by_lv[lv_i] = res_lv
 
-                    m1, m2, m3, m4 = st.columns(4)
-                    m1.metric("Selected EQA (m)", f"{ubias_m} kỳ" + (" (⚠️ < 6)" if 0 < ubias_m < 6 else ""))
-                    m2.metric("RMS_bias %", f"{rms_bias_raw:.4f}%")
-                    m3.metric("Uref_RMS %", f"{uref_rms_raw:.4f}%")
-                    m4.metric("Ubias % (Full Float)", f"{ubias_raw:.4f}%")
+                        with b_cols[idx_lv]:
+                            shared_tag = " *(dùng chung L1)*" if (share_lv1_bias and lv_i > 1) else ""
+                            st.markdown(f"##### 📌 {lv_title}{shared_tag}")
+                            bm1, bm2 = st.columns(2)
+                            bm1.metric("Selected EQA (m)", f"{res_lv['m']} kỳ")
+                            bm2.metric("Ubias % (Full Float)", f"{res_lv['ubias_raw']:.4f}%")
 
-                    warn_peer = ""
-                    if ubias_res["missing_peer_months"]:
-                        warn_peer = f" &nbsp;|&nbsp; <span style='color:#B45309;'><b>⚠️ Thiếu Peer SD/N:</b> {', '.join(ubias_res['missing_peer_months'])}</span>"
-                    render_html(f"""
-                    <div class="history-meta-bar" style="margin-top:6px;">
-                        <span>📌 <b>Các kỳ EQA đã chọn:</b> <code>{selected_eqa_str}</code>{warn_peer}</span>
-                    </div>
-                    """)
+                            warn_peer = ""
+                            if res_lv["missing_peer_months"]:
+                                warn_peer = f" &nbsp;|&nbsp; <span style='color:#B45309;'><b>⚠️ Thiếu Peer SD/N:</b> {', '.join(res_lv['missing_peer_months'])}</span>"
+                            render_html(f"""
+                            <div class="history-meta-bar">
+                                <span><b>RMS_bias:</b> <code>{res_lv['rms_bias_raw']:.4f}%</code></span>
+                                <span><b>Uref_RMS:</b> <code>{res_lv['uref_rms_raw']:.4f}%</code></span>
+                                <span><b>Kỳ chọn:</b> <code>{res_lv['months_str']}</code>{warn_peer}</span>
+                            </div>
+                            """)
 
             elif mu_method == MU_METHODS[1]:
                 ucal_c1, ucal_c2 = st.columns([1.4, 3.6], vertical_alignment="bottom")
-                ubias_raw = float(
+                ucal_val = float(
                     ucal_c1.number_input(
                         "u_cal % (từ NSX)",
                         min_value=0.0,
@@ -676,13 +738,30 @@ def render_mu_calculator_page():
                         disabled=step2_locked,
                     )
                 )
-                selected_eqa_str = f"u_cal={ubias_raw:.4f}%"
+                for lv_i in range(1, num_levels + 1):
+                    ubias_by_lv[lv_i] = {
+                        "has_valid": True,
+                        "m": 1,
+                        "rms_bias_raw": 0.0,
+                        "uref_rms_raw": 0.0,
+                        "ubias_raw": ucal_val,
+                        "months_str": f"u_cal={ucal_val:.4f}%",
+                        "missing_peer_months": [],
+                    }
                 ucal_c2.info("Áp dụng ISO/TS 20914:2019 (Hình 3): Uc% = √(Uprec%² + ucal%²).")
 
             else:
-                ubias_raw = 0.0
-                selected_eqa_str = "None (Exemption)"
                 method_note = EXEMPTION_NOTE
+                for lv_i in range(1, num_levels + 1):
+                    ubias_by_lv[lv_i] = {
+                        "has_valid": True,
+                        "m": 0,
+                        "rms_bias_raw": 0.0,
+                        "uref_rms_raw": 0.0,
+                        "ubias_raw": 0.0,
+                        "months_str": "None (Exemption)",
+                        "missing_peer_months": [],
+                    }
                 st.warning(f"Chế độ miễn trừ (ISO/TS 20914 & ILAC-G17): **{EXEMPTION_NOTE}**")
 
         # ======================================================================
@@ -753,10 +832,14 @@ def render_mu_calculator_page():
 
             lv_cols = st.columns(num_levels)
             records_to_save = []
+            missing_eqa_levels: List[str] = []
 
             for idx in range(num_levels):
                 lv_no = idx + 1
                 lv_title = level_names[idx]
+                lv_bias = ubias_by_lv[lv_no]
+                ubias_lv_raw = lv_bias["ubias_raw"]
+
                 df_lv_lots = (
                     df_test_lots[df_test_lots["level_no"] == lv_no].copy().reset_index(drop=True)
                     if not df_test_lots.empty
@@ -845,7 +928,10 @@ def render_mu_calculator_page():
                         mean_ref_lv = uprec_res["mean_ref"]
 
                     if has_uprec:
-                        uc_raw = math.sqrt(uprec_raw ** 2 + ubias_raw ** 2)
+                        if mu_method == MU_METHODS[0] and lv_bias["m"] == 0:
+                            missing_eqa_levels.append(lv_title)
+
+                        uc_raw = math.sqrt(uprec_raw ** 2 + ubias_lv_raw ** 2)
                         ue_raw = 2.0 * uc_raw
                         ue_final = _ceil_2dec(ue_raw)
                         is_pass = ue_final <= chosen_tea_pct
@@ -865,15 +951,17 @@ def render_mu_calculator_page():
                         </div>
                         """)
 
-                        k1, k2, k3 = st.columns(3)
+                        k1, k2, k3, k4 = st.columns(4)
                         k1.metric("Uprec %", f"{uprec_raw:.4f}%")
-                        k2.metric("Uc %", f"{uc_raw:.4f}%")
-                        k3.metric("UE % (k=2)", f"{ue_final:.2f}%")
+                        k2.metric("Ubias %", f"{ubias_lv_raw:.4f}%")
+                        k3.metric("Uc %", f"{uc_raw:.4f}%")
+                        k4.metric("UE % (k=2)", f"{ue_final:.2f}%")
 
                         render_html(f"""
                         <div class="history-meta-bar">
                             <span><b>UE gốc:</b> <code>{ue_raw:.6f}%</code> → làm tròn lên <b>{ue_final:.2f}%</b>{abs_str}</span>
                             <span><b>IQC:</b> <code>{uprec_note}</code></span>
+                            <span><b>EQA ({lv_bias['m']} kỳ):</b> <code>{lv_bias['months_str']}</code></span>
                         </div>
                         """)
 
@@ -886,11 +974,11 @@ def render_mu_calculator_page():
                             "level_name": lv_title,
                             "mu_method": mu_method,
                             "selected_lots": lots_used_str,
-                            "selected_eqa": selected_eqa_str,
+                            "selected_eqa": lv_bias["months_str"],
                             "uprec_pct": uprec_raw,
-                            "rms_bias_pct": rms_bias_raw,
-                            "uref_rms_pct": uref_rms_raw,
-                            "ubias_pct": ubias_raw,
+                            "rms_bias_pct": lv_bias["rms_bias_raw"],
+                            "uref_rms_pct": lv_bias["uref_rms_raw"],
+                            "ubias_pct": ubias_lv_raw,
                             "uc_pct": uc_raw,
                             "ue_pct": ue_final,
                             "tea_source": chosen_tea_src,
@@ -909,8 +997,12 @@ def render_mu_calculator_page():
             ):
                 if not records_to_save:
                     queue_popup("Chưa chọn lô IQC", "Vui lòng chọn ít nhất 1 lô IQC trước khi lưu.", "warning")
-                elif mu_method == MU_METHODS[0] and ubias_m == 0:
-                    queue_popup("Chưa chọn kỳ EQA", "Vui lòng mở năm và tích chọn ít nhất 1 kỳ EQA hợp lệ ở Step 2 (hoặc đổi MU Method).", "warning")
+                elif mu_method == MU_METHODS[0] and missing_eqa_levels:
+                    queue_popup(
+                        "Chưa chọn kỳ EQA",
+                        f"Các mức chưa chọn kỳ EQA ở Step 2: {', '.join(missing_eqa_levels)} (hoặc tích 'Dùng chung kỳ EQA của Level 1').",
+                        "warning",
+                    )
                 else:
                     save_mu_summary_records(
                         instrument_name=sel_inst,
