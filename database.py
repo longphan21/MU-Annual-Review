@@ -14,6 +14,16 @@ MU_SUMMARY_HEADERS = [
     "ue_pct", "tea_source", "tea_pct", "eval_status", "notes", "updated_at"
 ]
 
+ANNUAL_REVIEW_HEADERS = [
+    "id", "review_year", "instrument_name", "test_code", "test_full_name", "unit",
+    "level_no", "level_name", "method_group", "tea_source", "tea_pct",
+    "cv_nsx_pct", "selected_lots", "total_points", "pooled_mean", "pooled_sd",
+    "cum_cv_pct", "prec_limit_pct", "prec_status",
+    "selected_eqa", "eqa_count", "eqa_pass_count", "mean_abs_bias_pct",
+    "true_limit_pct", "true_status", "sigma_val", "final_status",
+    "capa_notes", "updated_at"
+]
+
 
 def normalize_test_info(test_code: str, test_full_name: str = "") -> Tuple[str, str]:
     """Đồng nhất GOT -> AST và GPT -> ALT khớp với app Sigma."""
@@ -65,12 +75,12 @@ def _get_readonly_ws(name: str):
 
 @st.cache_resource(show_spinner=False)
 def _get_writable_ws(name: str, headers_tuple: tuple):
-    """Mở hoặc tự tạo sheet lưu kết quả trên file Google Sheets mới của app MU."""
+    """Mở hoặc tự tạo sheet lưu kết quả trên file Google Sheets riêng của app MU & Annual Review."""
     doc = _retry_gspread(get_mu_spreadsheet)
     try:
         ws = _retry_gspread(doc.worksheet, name)
     except gspread.exceptions.WorksheetNotFound:
-        ws = _retry_gspread(doc.add_worksheet, title=name, rows=3000, cols=max(len(headers_tuple), 24))
+        ws = _retry_gspread(doc.add_worksheet, title=name, rows=3000, cols=max(len(headers_tuple), 32))
         _retry_gspread(ws.append_row, list(headers_tuple))
     return ws
 
@@ -85,7 +95,7 @@ def _ensure_ws_capacity(ws, target_rows: int):
 
 def _ensure_ws_headers(ws, expected_headers: List[str]) -> List[List[Any]]:
     if ws.col_count < len(expected_headers):
-        _retry_gspread(ws.resize, rows=max(ws.row_count, 1000), cols=max(len(expected_headers), 24))
+        _retry_gspread(ws.resize, rows=max(ws.row_count, 1000), cols=max(len(expected_headers), 32))
 
     all_vals = _retry_gspread(ws.get_all_values)
     if not all_vals:
@@ -134,6 +144,7 @@ def clear_db_cache():
 @st.cache_resource(show_spinner=False)
 def init_database():
     _get_writable_ws("mu_summary", tuple(MU_SUMMARY_HEADERS))
+    _get_writable_ws("annual_review_summary", tuple(ANNUAL_REVIEW_HEADERS))
     return True
 
 
@@ -239,7 +250,43 @@ def get_all_tea_standards() -> pd.DataFrame:
 
 
 # ==============================================================================
-# MEASUREMENT UNCERTAINTY SUMMARY STORAGE (mu_summary trên file Google Sheets mới)
+# SHARED HELPER FOR YEAR + INSTRUMENT + TEST UPSERT/DELETE
+# ==============================================================================
+def _delete_matching_year_rows(ws, all_vals: List[List[Any]], review_year: Optional[str], instrument_name: Optional[str], test_code: str):
+    if len(all_vals) <= 1:
+        return
+    headers = all_vals[0]
+    yr_idx = headers.index("review_year") if "review_year" in headers else 1
+    inst_idx = headers.index("instrument_name") if "instrument_name" in headers else 2
+    test_idx = headers.index("test_code") if "test_code" in headers else 3
+    norm_code, _ = normalize_test_info(test_code, "")
+    target_yr = str(review_year).strip() if review_year else None
+
+    rows_to_del = []
+    for i in range(len(all_vals) - 1, 0, -1):
+        row_i = all_vals[i]
+        r_test, _ = normalize_test_info(row_i[test_idx] if test_idx < len(row_i) else "", "")
+        match_test = r_test.upper() == norm_code.upper()
+        match_inst = (
+            True
+            if not instrument_name
+            else str(row_i[inst_idx]).strip().lower() == instrument_name.strip().lower()
+        )
+        match_yr = True if not target_yr else str(row_i[yr_idx]).strip() == target_yr
+        if match_test and match_inst and match_yr:
+            rows_to_del.append(i + 1)
+
+    if rows_to_del:
+        min_r, max_r = min(rows_to_del), max(rows_to_del)
+        if max_r - min_r + 1 == len(rows_to_del):
+            _retry_gspread(ws.delete_rows, min_r, max_r)
+        else:
+            for r_idx in rows_to_del:
+                _retry_gspread(ws.delete_rows, r_idx)
+
+
+# ==============================================================================
+# MEASUREMENT UNCERTAINTY SUMMARY STORAGE (mu_summary)
 # ==============================================================================
 def save_mu_summary_records(
     instrument_name: str,
@@ -252,32 +299,7 @@ def save_mu_summary_records(
     norm_code, norm_name = normalize_test_info(test_code, "")
     yr_clean = str(review_year).strip()
 
-    if len(all_vals) > 1:
-        headers = all_vals[0]
-        yr_idx = headers.index("review_year") if "review_year" in headers else 1
-        inst_idx = headers.index("instrument_name") if "instrument_name" in headers else 2
-        test_idx = headers.index("test_code") if "test_code" in headers else 3
-
-        rows_to_del = []
-        for i in range(len(all_vals) - 1, 0, -1):
-            row_i = all_vals[i]
-            r_yr = str(row_i[yr_idx]).strip() if yr_idx < len(row_i) else ""
-            r_inst = str(row_i[inst_idx]).strip().lower() if inst_idx < len(row_i) else ""
-            r_test, _ = normalize_test_info(row_i[test_idx] if test_idx < len(row_i) else "", "")
-            if (
-                r_yr == yr_clean
-                and r_inst == instrument_name.strip().lower()
-                and r_test.upper() == norm_code.upper()
-            ):
-                rows_to_del.append(i + 1)
-
-        if rows_to_del:
-            min_r, max_r = min(rows_to_del), max(rows_to_del)
-            if max_r - min_r + 1 == len(rows_to_del):
-                _retry_gspread(ws.delete_rows, min_r, max_r)
-            else:
-                for r_idx in rows_to_del:
-                    _retry_gspread(ws.delete_rows, r_idx)
+    _delete_matching_year_rows(ws, all_vals, yr_clean, instrument_name, norm_code)
 
     after_vals = _ensure_ws_headers(ws, MU_SUMMARY_HEADERS)
     existing = _values_to_records(after_vals)
@@ -350,25 +372,112 @@ def delete_mu_summary_by_test(
 ):
     ws = _get_writable_ws("mu_summary", tuple(MU_SUMMARY_HEADERS))
     all_vals = _retry_gspread(ws.get_all_values)
-    norm_code, _ = normalize_test_info(test_code, "")
-    target_yr = str(review_year).strip() if review_year else None
+    _delete_matching_year_rows(ws, all_vals, review_year, instrument_name, test_code)
+    clear_db_cache()
 
-    if len(all_vals) > 1:
-        headers = all_vals[0]
-        yr_idx = headers.index("review_year") if "review_year" in headers else 1
-        inst_idx = headers.index("instrument_name") if "instrument_name" in headers else 2
-        test_idx = headers.index("test_code") if "test_code" in headers else 3
 
-        for i in range(len(all_vals) - 1, 0, -1):
-            row_i = all_vals[i]
-            r_test, _ = normalize_test_info(row_i[test_idx] if test_idx < len(row_i) else "", "")
-            match_test = r_test.upper() == norm_code.upper()
-            match_inst = (
-                True
-                if not instrument_name
-                else str(row_i[inst_idx]).strip().lower() == instrument_name.strip().lower()
-            )
-            match_yr = True if not target_yr else str(row_i[yr_idx]).strip() == target_yr
-            if match_test and match_inst and match_yr:
-                _retry_gspread(ws.delete_rows, i + 1)
+# ==============================================================================
+# ANNUAL PRECISION & TRUENESS SUMMARY STORAGE (annual_review_summary)
+# ==============================================================================
+def save_annual_review_records(
+    instrument_name: str,
+    test_code: str,
+    level_records: List[Dict[str, Any]],
+    review_year: str = "2026",
+):
+    ws = _get_writable_ws("annual_review_summary", tuple(ANNUAL_REVIEW_HEADERS))
+    all_vals = _ensure_ws_headers(ws, ANNUAL_REVIEW_HEADERS)
+    norm_code, norm_name = normalize_test_info(test_code, "")
+    yr_clean = str(review_year).strip()
+
+    _delete_matching_year_rows(ws, all_vals, yr_clean, instrument_name, norm_code)
+
+    after_vals = _ensure_ws_headers(ws, ANNUAL_REVIEW_HEADERS)
+    existing = _values_to_records(after_vals)
+    next_id = max([int(r["id"]) for r in existing if str(r.get("id", "")).isdigit()], default=0)
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    rows_to_add = []
+    for rec in level_records:
+        next_id += 1
+        tot_pts = rec.get("total_points")
+        p_mean = rec.get("pooled_mean")
+        p_sd = rec.get("pooled_sd")
+        cv_nsx = rec.get("cv_nsx_pct")
+        rows_to_add.append([
+            next_id,
+            yr_clean,
+            rec.get("instrument_name", instrument_name),
+            norm_code,
+            rec.get("test_full_name", norm_name or norm_code),
+            rec.get("unit", ""),
+            int(rec.get("level_no", 1) or 1),
+            rec.get("level_name", "Level 1 (LOW)"),
+            rec.get("method_group", ""),
+            rec.get("tea_source", ""),
+            round(float(rec.get("tea_pct", 0.0) or 0.0), 2),
+            "" if (cv_nsx is None or float(cv_nsx) <= 0) else round(float(cv_nsx), 3),
+            rec.get("selected_lots", ""),
+            "" if tot_pts is None else int(tot_pts),
+            "" if p_mean is None else round(float(p_mean), 3),
+            "" if p_sd is None else round(float(p_sd), 4),
+            round(float(rec.get("cum_cv_pct", 0.0) or 0.0), 3),
+            round(float(rec.get("prec_limit_pct", 0.0) or 0.0), 3),
+            rec.get("prec_status", ""),
+            rec.get("selected_eqa", ""),
+            int(rec.get("eqa_count", 0) or 0),
+            int(rec.get("eqa_pass_count", 0) or 0),
+            round(float(rec.get("mean_abs_bias_pct", 0.0) or 0.0), 3),
+            round(float(rec.get("true_limit_pct", 0.0) or 0.0), 3),
+            rec.get("true_status", ""),
+            round(float(rec.get("sigma_val", 0.0) or 0.0), 2),
+            rec.get("final_status", ""),
+            rec.get("capa_notes", ""),
+            now_str,
+        ])
+
+    if rows_to_add:
+        _ensure_ws_capacity(ws, len(existing) + len(rows_to_add) + 10)
+        _retry_gspread(ws.append_rows, rows_to_add)
+    clear_db_cache()
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def get_all_annual_reviews() -> pd.DataFrame:
+    ws = _get_writable_ws("annual_review_summary", tuple(ANNUAL_REVIEW_HEADERS))
+    all_vals = _ensure_ws_headers(ws, ANNUAL_REVIEW_HEADERS)
+    records = _values_to_records(all_vals)
+    if not records:
+        return pd.DataFrame(columns=ANNUAL_REVIEW_HEADERS)
+
+    for r in records:
+        norm_c, norm_n = normalize_test_info(r.get("test_code", ""), r.get("test_full_name", ""))
+        r["test_code"] = norm_c
+        r["test_full_name"] = norm_n or norm_c
+
+    df = pd.DataFrame(records)
+    for col in ANNUAL_REVIEW_HEADERS:
+        if col not in df.columns:
+            df[col] = ""
+    num_cols = [
+        "level_no", "tea_pct", "cv_nsx_pct", "total_points", "pooled_mean", "pooled_sd",
+        "cum_cv_pct", "prec_limit_pct", "eqa_count", "eqa_pass_count",
+        "mean_abs_bias_pct", "true_limit_pct", "sigma_val"
+    ]
+    for c in num_cols:
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+    return df[ANNUAL_REVIEW_HEADERS].sort_values(
+        by=["review_year", "instrument_name", "test_code", "level_no"],
+        ascending=[False, True, True, True],
+    ).reset_index(drop=True)
+
+
+def delete_annual_review_by_test(
+    test_code: str,
+    instrument_name: Optional[str] = None,
+    review_year: Optional[str] = None,
+):
+    ws = _get_writable_ws("annual_review_summary", tuple(ANNUAL_REVIEW_HEADERS))
+    all_vals = _retry_gspread(ws.get_all_values)
+    _delete_matching_year_rows(ws, all_vals, review_year, instrument_name, test_code)
     clear_db_cache()
